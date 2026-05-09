@@ -1,4 +1,7 @@
+import argparse
+import random
 import json
+import math
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Dict, List, Optional, Union
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
@@ -31,6 +34,7 @@ chat_encoding_spec_map = {
     "deepseekv4": "dsv4",
 }
 
+
 class OpenAIServingChat():
 
     def __init__(self, tokenizer_path: str, tool_call_parser: str):
@@ -43,11 +47,10 @@ class OpenAIServingChat():
         self.chat_encoding_spec = chat_encoding_spec_map.get(tool_call_parser, None)
 
         tokenizer_path = tokenizer_path
-        tokenizer_mode =  "auto"
-        trust_remote_code =  True
-        revision =  None
-        tokenizer_backend =  "huggingface"
-
+        tokenizer_mode = "auto"
+        trust_remote_code = True
+        revision = None
+        tokenizer_backend = "huggingface"
 
         self.tokenizer = get_tokenizer(
             tokenizer_path,
@@ -56,8 +59,6 @@ class OpenAIServingChat():
             revision=revision,
             tokenizer_backend=tokenizer_backend,
         )
-
-
 
     def _handle_last_assistant_message(
         self,
@@ -358,23 +359,122 @@ class OpenAIServingChat():
             stop=stop,
         )
 
+def sample_output_tokens(
+    mean: int,
+    stdev: float | None,
+    min_value: int | None,
+    max_value: int | None,
+    rng: random.Random,
+) -> int:
+    """
+    Sample output token count from Gaussian distribution.
+
+    If stdev is None or 0, returns the mean value directly.
+    Applies min/max bounds after sampling. If min is not set but stdev is,
+    defaults to 1. If max is not set but stdev is, defaults to mean + 5*stdev.
+
+    :param mean: Average number of output tokens.
+    :param stdev: Standard deviation for output tokens.
+    :param min_value: Minimum allowed output tokens.
+    :param max_value: Maximum allowed output tokens.
+    :param rng: Random number generator instance.
+    :return: Sampled integer token count.
+    """
+    if stdev is None or stdev <= 0:
+        return mean
+
+    sample = rng.gauss(mu=mean, sigma=stdev)
+    effective_min = min_value if min_value is not None else 1
+    effective_max = max_value if max_value is not None else mean + 5 * stdev
+
+    return max(effective_min, min(math.ceil(sample), effective_max))
+
+"""
+example useage:
+python convert_request.py \
+--input-path  ../data.jsonl \
+--tokenizer-path models/DeepSeek-V4-Flash-FP8/ \
+--tool-call-parser deepseekv4  \
+--output-tokens 1000  \
+--max-request-num 100
+"""
 
 if __name__ == "__main__":
-    input_path = "dsv4_data_10.jsonl"
-    tokenizer_path = "/data1/models/DeepSeek-V4-Flash-FP8"
-    tool_call_parser = "deepseekv4"
+    parser = argparse.ArgumentParser(description="Convert OpenAI requests to GuideLLM dataset")
+    parser.add_argument(
+        "--input-path", type=str, required=True, help="Path to input JSONL file"
+    )
+    parser.add_argument(
+        "--tokenizer-path", type=str, required=True, help="Path to tokenizer model"
+    )
+    parser.add_argument(
+        "--tool-call-parser", type=str, required=True, help="Tool call parser name"
+    )
+    parser.add_argument(
+        "--output-path", type=str, default=None, help="Path to output JSONL file"
+    )
+    parser.add_argument(
+        "--max-request-num",
+        type=int,
+        default=100,
+        help="max request num to process",
+    )
+    parser.add_argument(
+        "--output-tokens",
+        type=int,
+        default=1000,
+        help="Average number of output tokens per request",
+    )
+    parser.add_argument(
+        "--output-tokens-stdev",
+        type=float,
+        default=400,
+        help="Standard deviation for output token Gaussian sampling",
+    )
+    parser.add_argument(
+        "--output-tokens-min",
+        type=int,
+        default=None,
+        help="Minimum output token count (default: 1 if stdev set)",
+    )
+    parser.add_argument(
+        "--output-tokens-max",
+        type=int,
+        default=None,
+        help="Maximum output token count (default: mean + 5*stdev if stdev set)",
+    )
+    parser.add_argument(
+        "--random-seed",
+        type=int,
+        default=42,
+        help="Random seed for reproducible sampling (default: 42)",
+    )
+    args = parser.parse_args()
 
-    output_path = input_path[:-6]+".guidellm.jsonl"
+    if args.output_path is None:
+        args.output_path = args.input_path[:-6] + ".guidellm.jsonl"
+
+    input_path = args.input_path
+    tokenizer_path = args.tokenizer_path
+    tool_call_parser = args.tool_call_parser
+
+    if args.output_path is not None:
+        output_path = args.output_path
+    else:
+        output_path = input_path[:-6] + ".guidellm.jsonl"
 
     openai_serving_chat = OpenAIServingChat(tokenizer_path, tool_call_parser)
+    rng = random.Random(args.random_seed)
 
+    out_lines = []
     line_cnt = 0
     with open(input_path, "r", encoding="utf-8") as infile:
         for line in infile:
             line = line.strip()
             if not line:
                 continue
-
+            if line_cnt >= args.max_request_num:
+                    break
             line_cnt += 1
             print(f"process line: {line_cnt}")
             try:
@@ -382,14 +482,32 @@ if __name__ == "__main__":
             except json.JSONDecodeError as exc:
                 print(f"Warning: skipping invalid JSON on line {line_cnt}: {exc}")
                 continue
-            
+
             payload = record["payload"]
 
             request = ChatCompletionRequest(**payload)
 
             # print("request:", request)
-            
+
             processed_req = openai_serving_chat._process_messages(request, is_multimodal=False)
             # print("response:", response)
             prompt = processed_req.prompt
             print("prompt:", prompt)
+
+            target_output = sample_output_tokens(
+                mean=args.output_tokens,
+                stdev=args.output_tokens_stdev,
+                min_value=args.output_tokens_min,
+                max_value=args.output_tokens_max,
+                rng=rng,
+            )
+
+            output_record: dict[str, Any] = {
+                "prompt": prompt,
+                "output_tokens_count": target_output,
+            }
+
+            out_lines.append(json.dumps(output_record, ensure_ascii=False) + "\n")
+        
+    with open(output_path, "w", encoding="utf-8") as outfile:
+        outfile.writelines(out_lines)
